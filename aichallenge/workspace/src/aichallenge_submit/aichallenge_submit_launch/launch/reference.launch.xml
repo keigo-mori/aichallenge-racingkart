@@ -141,9 +141,24 @@
   </group>
 
   <group if="$(eval &quot;'$(var control_method)' == 'mpc'&quot;)">
+    <!-- MPC outputs the nominal command. -->
     <include file="$(find-pkg-share aichallenge_submit_launch)/launch/control/mpc.launch.xml">
       <arg name="use_sim_time" value="$(var use_sim_time)"/>
+      <arg name="output_control_cmd" value="/mpc/control_cmd"/>
     </include>
+    <!-- Stuck recovery generates a recovery command and active flag from the nominal command. -->
+    <node pkg="stuck_recovery_controller" exec="stuck_recovery_controller_node" name="stuck_recovery_controller" output="screen">
+      <param name="use_sim_time" value="$(var use_sim_time)"/>
+      <remap from="/control/command/nominal_control_cmd" to="/mpc/control_cmd"/>
+    </node>
+    <!-- Arbiter selects between MPC and recovery commands. -->
+    <node pkg="control_cmd_arbiter" exec="control_cmd_arbiter_node" name="control_cmd_arbiter" output="screen">
+      <param name="use_sim_time" value="$(var use_sim_time)"/>
+      <param name="mpc_cmd_topic" value="/mpc/control_cmd"/>
+      <param name="recovery_cmd_topic" value="/recovery/control_cmd"/>
+      <param name="active_topic" value="/stuck_recovery/active"/>
+      <param name="output_cmd_topic" value="/control/command/control_cmd"/>
+    </node>
   </group>
 
   <group if="$(eval &quot;'$(var control_method)' == 'tiny_lidar_net'&quot;)">
