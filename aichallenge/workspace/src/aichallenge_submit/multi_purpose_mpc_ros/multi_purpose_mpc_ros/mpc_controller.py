@@ -56,7 +56,7 @@ RED = ColorRGBA(r=1.0, g=0.0, b=0.0, a=1.0)
 YELLOW = ColorRGBA(r=1.0, g=1.0, b=0.0, a=1.0)
 CYAN = ColorRGBA(r=0.0, g=156.0 / 255.0, b=209.0 / 255.0, a=1.0)
 
-def array_to_ackermann_control_command(stamp, u: np.ndarray, acc: float) -> AckermannControlCommand:
+def array_to_ackermann_control_command(stamp, u: np.ndarray, acc: float, max_acc: float = 1.0) -> AckermannControlCommand:
     msg = AckermannControlCommand()
     msg.stamp = stamp
     msg.lateral.stamp = stamp
@@ -64,7 +64,7 @@ def array_to_ackermann_control_command(stamp, u: np.ndarray, acc: float) -> Acke
     msg.lateral.steering_tire_rotation_rate = 2.0
     msg.longitudinal.stamp = stamp
     msg.longitudinal.speed = u[0]
-    msg.longitudinal.acceleration = acc
+    msg.longitudinal.acceleration = np.clip(acc, -100.0, max_acc)
     return msg
 
 def yaw_from_quaternion(q: Quaternion):
@@ -118,14 +118,14 @@ class MPCController(Node):
     PKG_PATH: str = get_package_share_directory('multi_purpose_mpc_ros') + "/"
     # MAX_LAPS = 6
     MAX_LAPS = 10000
-    BUG_VEL = 40.0 # km/h
-    BUG_ACC = 400.0
+    BUG_VEL = 25.0 # km/h
+    BUG_ACC = 1.0
 
     SHOW_PLOT_ANIMATION = False
     PLOT_RESULTS = False
     ANIMATION_INTERVAL = 20
 
-    KP = 100.0
+    KP = 10.0
 
     def __init__(self, config_path: str, ref_vel_config_path: Optional[str]) -> None:
         super().__init__("mpc_controller") # type: ignore
@@ -476,6 +476,9 @@ class MPCController(Node):
         self._last_lap_time = 0.0
         self._lap_times = [None] * (self.MAX_LAPS + 1) # +1 means include lap 0
 
+        # AWSIM turbo boost state (from /awsim/status)
+        self._awsim_is_boosting = False
+
         # condition
         self._last_condition = None
         self._last_colliding_time = None
@@ -498,6 +501,8 @@ class MPCController(Node):
         if self.USE_BUG_ACC:
           self._command_pub = self.create_publisher(
             AckermannControlBoostCommand, "/boost_commander/command", 1)
+          self._command_raw_pub = self.create_publisher(
+            AckermannControlBoostCommand, "/boost_commander/command_raw", 1)
         else:
           self._command_pub = self.create_publisher(
             AckermannControlCommand, "/control/command/control_cmd", 1)
@@ -567,20 +572,33 @@ class MPCController(Node):
 
         ackerman_boost_cmd = AckermannControlBoostCommand()
         ackerman_boost_cmd.command = ackerman_cmd
-        ackerman_boost_cmd.boost_mode = bug_acc_enabled
+        # boost_mode is true only when AWSIM turbo boost is actively firing.
+        # BoostCommander sets this flag via /awsim/status callback.
+        ackerman_boost_cmd.boost_mode = self._awsim_is_boosting and bug_acc_enabled
         return ackerman_boost_cmd
 
     def _publish_control_command(self, stamp, u, acc, bug_acc_enabled):
         cmd = self._create_ackerman_control_command(stamp, u, acc, bug_acc_enabled)
 
+        if not self.USE_BUG_ACC:
+            # compensate steering angle for the real vehicle
+            # AWSIMにおいても後段のactuation_cmd_converter でgainを考慮した指令を生成するため、実機/sim問わず
+            # gain を掛ける
+            cmd.lateral.steering_tire_angle *= self._mpc_cfg.steering_tire_angle_gain_var
+            self._command_pub.publish(cmd)
+            return
+
         # publish raw control command
         self._command_raw_pub.publish(cmd)
 
         # compensate steering angle for the real vehicle
-        # AWSIMにおいても後段のactuation_cmd_converter でgainを考慮した指令を生成するため、実機/sim問わず
-        # gain を掛ける
-        cmd.lateral.steering_tire_angle *= self._mpc_cfg.steering_tire_angle_gain_var
+        cmd.command.lateral.steering_tire_angle *= self._mpc_cfg.steering_tire_angle_gain_var
+        # Publish to BoostCommander. The C++ node relays it to /control/command/control_cmd.
         self._command_pub.publish(cmd)
+        if bug_acc_enabled:
+            self.get_logger().info(
+                f"boost_mode cmd sent: acc={cmd.command.longitudinal.acceleration:.1f}",
+                throttle_duration_sec=0.5)
 
 
     def _odom_callback(self, msg: Odometry) -> None:
@@ -622,6 +640,8 @@ class MPCController(Node):
         self._trajectory = msg
 
     def _awsim_status_callback(self, msg):
+        if len(msg.data) > 6:
+            self._awsim_is_boosting = msg.data[6] > 0.5
         laps = int(msg.data[1])
         lap_time = msg.data[2]
         # section = int(msg.data[3])
@@ -836,18 +856,18 @@ class MPCController(Node):
             def deg2rad(deg):
                 return deg * np.pi / 180.0
 
-            if abs(v) > kmh_to_m_per_sec(44.0) or \
-             (abs(v) > kmh_to_m_per_sec(38.0) and abs(max_delta) > deg2rad(12.0)):
+            if abs(v) > kmh_to_m_per_sec(34.0) or \
+             (abs(v) > kmh_to_m_per_sec(32.0) and abs(max_delta) > deg2rad(15.0)):
                 bug_acc_enabled = False
                 acc = self._mpc_cfg.a_min / 3.0 * 2.0
                 self._pred_marker_color = RED
-            elif abs(v) > kmh_to_m_per_sec(41.0) or abs(u[1]) > deg2rad(10.0):
+            elif abs(v) > kmh_to_m_per_sec(33.0) or abs(u[1]) > deg2rad(12.0):
                 bug_acc_enabled = False
                 acc = self._mpc_cfg.a_max
                 self._pred_marker_color = YELLOW
             else:
                 bug_acc_enabled = True
-                acc = 500.0
+                # acc = self._mpc_cfg.a_max
                 self._pred_marker_color = CYAN
         else:
             acc =  self.KP * (u[0] - v)
@@ -926,7 +946,16 @@ class MPCController(Node):
             self._control()
 
         # Publish zero command to stop the car completely
-        zero_cmd = self._create_ackerman_control_command(self.get_clock().now(), [0.0, 0.0], 0.0, False)
+        zero_stamp = self.get_clock().now()
+        zero_cmd = self._create_ackerman_control_command(zero_stamp, [0.0, 0.0], 0.0, False)
+        if self.USE_BUG_ACC:
+            zero_cmd.command.stamp = zero_stamp.to_msg()
+            zero_cmd.command.longitudinal.stamp = zero_stamp.to_msg()
+            zero_cmd.command.lateral.stamp = zero_stamp.to_msg()
+        else:
+            zero_cmd.stamp = zero_stamp.to_msg()
+            zero_cmd.longitudinal.stamp = zero_stamp.to_msg()
+            zero_cmd.lateral.stamp = zero_stamp.to_msg()
         self._command_pub.publish(zero_cmd)
 
         self.get_logger().warn(">> Stop Completed!")
