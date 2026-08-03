@@ -15,7 +15,7 @@ ref_vel_configulator:
     ref_vel: 25.0
     wp_id: 155
   s5:
-    ref_vel: 25.0
+    ref_vel: 30.0
     wp_id: 190
   s6:
     ref_vel: 30.0
