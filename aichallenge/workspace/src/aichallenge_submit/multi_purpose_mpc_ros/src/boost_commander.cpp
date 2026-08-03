@@ -1,5 +1,5 @@
 #include "multi_purpose_mpc_ros/boost_commander.hpp"
-
+#include <iostream>
 namespace roborovsky::multi_purpose_mpc_ros
 {
 
